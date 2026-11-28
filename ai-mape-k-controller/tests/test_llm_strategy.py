@@ -35,18 +35,28 @@ def _card(strategy_id: str, margin: float = 1.1, util: float = 0.9,
 
 
 class FakeAdvisor(LLMAdvisor):
-    """不发网络请求的假顾问：返回预置候选。"""
+    """不发网络请求的假顾问：按轮次返回预置候选。"""
 
-    def __init__(self, cards: List[Dict[str, Any]], configured: bool = True):
+    def __init__(self, cards: List[Dict[str, Any]], configured: bool = True,
+                 rounds: List[List[Dict[str, Any]]] = None):
         super().__init__(LLMConfig(api_key="test-key" if configured else "",
                                    model="fake-model"))
         self.cards = cards
+        self.rounds = rounds
+        self.calls = 0
+        self.feedback_seen: List[Any] = []
         self.seen_features: Dict[str, Any] = {}
 
-    def suggest_strategies(self, features, config, profile="composite", n_candidates=3):
+    def suggest_strategies(self, features, config, profile="composite",
+                           n_candidates=3, feedback=None):
+        self.calls += 1
+        self.feedback_seen.append(feedback)
         self.seen_features = dict(features)
         if not self.cfg.configured:
             return False, {"error": "未配置 API Key"}
+        if self.rounds is not None:
+            index = min(self.calls - 1, len(self.rounds) - 1)
+            return True, [dict(card) for card in self.rounds[index]]
         return True, [dict(card) for card in self.cards]
 
 
@@ -170,6 +180,16 @@ class TestAdvisorContracts(unittest.TestCase):
     def test_legacy_suggest_params_still_available(self):
         self.assertTrue(hasattr(LLMAdvisor, "suggest_params"))
         self.assertTrue(hasattr(LLMAdvisor, "suggest_strategies"))
+
+    def test_suggest_strategies_feedback_is_optional(self):
+        import inspect
+        params = inspect.signature(LLMAdvisor.suggest_strategies).parameters
+        self.assertIn("feedback", params)
+        self.assertIsNone(params["feedback"].default)
+        # 旧调用（不传 feedback）仍然可用且安全失败
+        ok, payload = LLMAdvisor(LLMConfig(api_key="")).suggest_strategies(
+            {"mean": 1.0}, {}, "composite", 3)
+        self.assertFalse(ok)
 
 
 class TestAcceptanceGates(unittest.TestCase):
@@ -383,7 +403,7 @@ class TestSearchModeIntegration(unittest.TestCase):
             "--profile", "diurnal", "--steps", "30", "--sequential",
             "--outdir", outdir, "--no-plot", "--quiet",
             "--slo-budget", "100",          # 放宽预算，确保候选可达标以验证"选优"分支
-            "--llm-mode", mode, "--llm-candidates", "2",
+            "--llm-mode", mode, "--llm-candidates", "2", "--llm-retries", "0",
             "--llm-feature-mode", "causal", "--llm-prefix-steps", "10",
         ] + list(extra))
 
@@ -548,6 +568,108 @@ class TestSearchModeIntegration(unittest.TestCase):
         self.assertGreaterEqual(ai["composite_score"], off_ai["composite_score"] - 1e-9)
         self.assertLessEqual(ai["cost_per_1k_requests"],
                              off_ai["cost_per_1k_requests"] * 1.05 + 1e-9)
+
+    def test_first_round_winner_calls_llm_once(self):
+        outdir = os.path.join(FIXTURE_DIR, "one_round_out")
+        fake = FakeAdvisor([_card("conservative_fallback", 1.05, 0.92, 3),
+                            _card("steady_conservative", 1.05, 0.95, 2)])
+        original = main_exp._build_advisor
+        main_exp._build_advisor = lambda args: fake
+        try:
+            result = main_exp.run_experiment(self._args(
+                outdir, extra=["--llm-min-uplift", "0", "--llm-retries", "1"]))
+        finally:
+            main_exp._build_advisor = original
+        with open(result["paths"]["llm_strategy"], encoding="utf-8") as handle:
+            record = json.load(handle)
+        self.assertEqual(fake.calls, 1, "首轮已有获胜者时不得再调用 LLM")
+        self.assertEqual(record["rounds_used"], 1)
+        self.assertEqual(record["total_llm_calls"], 1)
+        self.assertFalse(record["fallback_default"])
+
+    def test_retry_round_improves_and_is_accepted(self):
+        """首轮全拒 → 带反馈再提案 → 第二轮接受，且反馈含拒绝原因。"""
+        outdir = os.path.join(FIXTURE_DIR, "retry_ok_out")
+        round1 = [_card("burst_guard", 1.30, 0.84, 5),
+                  _card("burst_guard", 1.35, 0.82, 4)]
+        round2 = [_card("conservative_fallback", 1.05, 0.92, 3),
+                  _card("steady_conservative", 1.05, 0.95, 2)]
+        fake = FakeAdvisor([], rounds=[round1, round2])
+        original = main_exp._build_advisor
+        main_exp._build_advisor = lambda args: fake
+        try:
+            result = main_exp.run_experiment(self._args(
+                outdir, extra=["--llm-min-uplift", "0", "--llm-retries", "1"]))
+        finally:
+            main_exp._build_advisor = original
+
+        with open(result["paths"]["llm_strategy"], encoding="utf-8") as handle:
+            record = json.load(handle)
+        with open(result["paths"]["llm_trials"], encoding="utf-8") as handle:
+            trials = json.load(handle)
+
+        self.assertEqual(fake.calls, 2)
+        self.assertEqual(record["rounds_used"], 2)
+        self.assertEqual(record["total_llm_calls"], 2)
+        self.assertFalse(record["fallback_default"])
+        self.assertIsNotNone(record["selected_strategy"])
+
+        # 第二轮确实带上了第一轮的拒绝反馈，且不含敏感字段
+        feedback = fake.feedback_seen[1]
+        self.assertIsInstance(feedback, dict)
+        self.assertTrue(feedback["rejected"])
+        self.assertTrue(any(item.get("reason") for item in feedback["rejected"]))
+        self.assertNotIn("api_key", json.dumps(feedback).lower())
+
+        # rounds artifact 完整
+        self.assertEqual(len(record["rounds"]), 2)
+        for entry in record["rounds"]:
+            for key in ("round", "acceptance", "feedback_summary",
+                        "retry_triggered", "candidates"):
+                self.assertIn(key, entry)
+        self.assertTrue(record["rounds"][0]["retry_triggered"])
+        self.assertFalse(record["rounds"][1]["retry_triggered"])
+        self.assertEqual(len(trials["rounds"]), 2)
+        self.assertEqual(len(trials["rounds"][0]["trials"]), 3)   # 默认 + 2 候选
+
+    def test_retries_exhausted_falls_back(self):
+        outdir = os.path.join(FIXTURE_DIR, "retry_exhausted_out")
+        fake = FakeAdvisor([_card("burst_guard", 1.30, 0.84, 5),
+                            _card("burst_guard", 1.35, 0.82, 4)])
+        original = main_exp._build_advisor
+        main_exp._build_advisor = lambda args: fake
+        try:
+            result = main_exp.run_experiment(self._args(
+                outdir, extra=["--llm-min-uplift", "999", "--llm-retries", "1"]))
+        finally:
+            main_exp._build_advisor = original
+        with open(result["paths"]["llm_strategy"], encoding="utf-8") as handle:
+            record = json.load(handle)
+        self.assertEqual(fake.calls, 2)            # 1 首轮 + 1 重试，不无限重试
+        self.assertEqual(record["rounds_used"], 2)
+        self.assertTrue(record["fallback_default"])
+        self.assertEqual(record["applied_hints"], {})
+
+    def test_duplicate_second_round_falls_back(self):
+        """第二轮重复第一轮参数 → 去旧后不足 2 组 → 判无效并回退。"""
+        outdir = os.path.join(FIXTURE_DIR, "retry_dup_out")
+        same = [_card("burst_guard", 1.30, 0.84, 5),
+                _card("steady_conservative", 1.05, 0.95, 2)]
+        fake = FakeAdvisor([], rounds=[list(same), list(same)])
+        original = main_exp._build_advisor
+        main_exp._build_advisor = lambda args: fake
+        try:
+            result = main_exp.run_experiment(self._args(
+                outdir, extra=["--llm-min-uplift", "999", "--llm-retries", "1"]))
+        finally:
+            main_exp._build_advisor = original
+        with open(result["paths"]["llm_strategy"], encoding="utf-8") as handle:
+            record = json.load(handle)
+        self.assertEqual(fake.calls, 2)
+        self.assertTrue(record["fallback_default"])
+        self.assertEqual(record["applied_hints"], {})
+        self.assertIn("多样性", record["error"])
+        self.assertEqual(record["rounds_used"], 2)
 
     def test_off_mode_writes_no_llm_artifacts(self):
         outdir = os.path.join(FIXTURE_DIR, "off_out")

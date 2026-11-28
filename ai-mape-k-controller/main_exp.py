@@ -367,6 +367,76 @@ def _select_with_gates(trials: Sequence[Dict[str, Any]],
     return best, acceptance, baseline
 
 
+def _param_key(card: Dict[str, Any]) -> tuple:
+    """候选参数指纹（与去重口径一致），用于跨轮防止重复候选。"""
+    return (round(float(card.get("margin", 0.0)), 4),
+            round(float(card.get("target_util", 0.0)), 4),
+            int(float(card.get("horizon", 0))))
+
+
+def _compact_features(features: Dict[str, Any]) -> Dict[str, Any]:
+    keys = ("mode", "window_steps", "mean", "p95", "cv", "peak_ratio", "trend",
+            "volatility", "change_points", "dominant_period",
+            "periodicity_strength", "burst_ratio")
+    out: Dict[str, Any] = {}
+    for key in keys:
+        if key not in features:
+            continue
+        value = features[key]
+        out[key] = round(float(value), 4) if isinstance(value, (int, float)) else value
+    return out
+
+
+def _build_feedback(features: Dict[str, Any], baseline_trial: Optional[Dict[str, Any]],
+                    acceptance: Dict[str, Any], args: argparse.Namespace,
+                    base_seed: int) -> Dict[str, Any]:
+    """构造交给 LLM 的紧凑评估反馈（不含 Key / 文件内容 / 原始轨迹）。"""
+    baseline: Dict[str, Any] = {}
+    if baseline_trial is not None:
+        median = baseline_trial.get("median", {})
+        base_rep = _replicate_at(baseline_trial, base_seed) or {}
+        baseline = {
+            "base_seed": int(base_seed),
+            "base": {"composite_score": round(float(base_rep.get("composite_score", 0.0)), 4),
+                     "cost_per_1k_requests": round(float(base_rep.get("cost_per_1k_requests", 0.0)), 4)},
+            "median": {"composite_score": round(float(median.get("composite_score", 0.0)), 4),
+                       "cost_per_1k_requests": round(float(median.get("cost_per_1k_requests", 0.0)), 4)},
+        }
+
+    rejected = []
+    for candidate in acceptance.get("candidates", []):
+        if candidate.get("accepted"):
+            continue
+        strategy = candidate.get("strategy", {})
+        rejected.append({
+            "strategy_id": candidate.get("strategy_id"),
+            "margin": strategy.get("margin"),
+            "target_util": strategy.get("target_util"),
+            "horizon": strategy.get("horizon"),
+            "ensemble_prior": strategy.get("ensemble_prior"),
+            "season_period": strategy.get("season_period"),
+            "base_uplift_vs_default": candidate.get("base_uplift_vs_default"),
+            "median_uplift_vs_default": candidate.get("median_uplift_vs_default"),
+            "base_cost_increase_pct": candidate.get("base_cost_increase_pct"),
+            "median_cost_increase_pct": candidate.get("median_cost_increase_pct"),
+            "compliance": candidate.get("compliance"),
+            "reason": candidate.get("reason"),
+        })
+
+    return {
+        "features": _compact_features(features),
+        "baseline": baseline,
+        "thresholds": {
+            "min_uplift": float(args.llm_min_uplift),
+            "max_cost_increase_pct": float(args.llm_max_cost_increase_pct),
+            "slo_budget_pct": float(args.slo_budget),
+        },
+        "rejected": rejected,
+        "instructions": "上一轮候选全部未通过接受门槛；请避免重复这些参数组合，"
+                        "针对拒绝原因调整 margin / target_util / horizon（可按需给出先验）。",
+    }
+
+
 def _write_json(path: str, payload: object) -> str:
     """落盘 JSON（numpy 标量转 python 原生类型），不写入任何凭据。"""
     directory = os.path.dirname(os.path.abspath(path))
@@ -428,6 +498,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help="大模型介入方式：off 不调用 / advise 单次参数建议 / search 离线策略搜索")
     p.add_argument("--llm-candidates", type=int, default=3,
                    help="search 模式请求的候选策略数（会被钳制到 2~4）")
+    p.add_argument("--llm-retries", type=int, default=1,
+                   help="首批候选全部被拒时的再提案轮数（钳制到 0~2，总轮数 ≤ 1+retries）")
     p.add_argument("--llm-eval-seeds", type=int, default=3,
                    help="每个候选的噪声种子数（1~5，默认 3）")
     p.add_argument("--llm-min-uplift", type=float, default=0.5,
@@ -509,6 +581,9 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
     baseline_metrics: Dict[str, float] = {}
     selected_metrics: Optional[Dict[str, float]] = None
     llm_error: Optional[str] = None
+    round_records: List[Dict[str, Any]] = []
+    llm_calls = 0
+    max_rounds = 1
 
     if llm_mode != "off":
         advisor = _build_advisor(args)
@@ -532,50 +607,95 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
                 if not args.quiet:
                     print(f"  [llm] 参数建议失败，沿用默认参数：{llm_error[:120]}")
         else:
-            # search：LLM 出候选 → 同一段流量逐个评估 AI-MAPE → 硬约束选优
+            # search：LLM 出候选 → 评估 → 全拒则带反馈再提案（有限轮次）
             features = extract_features(values, mode=args.llm_feature_mode,
                                         prefix_steps=args.llm_prefix_steps)
-            ok, payload = advisor.suggest_strategies(features, cfg_dict, args.profile,
-                                                     args.llm_candidates)
-            if ok:
-                unique, duplicates = dedupe_candidates(payload)
+            max_rounds = 1 + max(0, min(2, int(getattr(args, "llm_retries", 1))))
+            seen_params: set = set()
+            feedback: Optional[Dict[str, Any]] = None
+            round_records: List[Dict[str, Any]] = []
+            llm_calls = 0
+            selected_trial = None
+            baseline_trial = None
+
+            for round_index in range(max_rounds):
+                ok, payload = advisor.suggest_strategies(
+                    features, cfg_dict, args.profile, args.llm_candidates,
+                    feedback=feedback)
+                llm_calls += 1
+                if not ok:
+                    llm_error = (str(payload.get("error", payload))[:200]
+                                 if isinstance(payload, dict) else str(payload)[:200])
+                    round_records.append({"round": round_index + 1, "candidates": [],
+                                          "trials": [], "acceptance": {},
+                                          "feedback_summary": feedback,
+                                          "retry_triggered": False,
+                                          "error": llm_error})
+                    break
+
+                fresh = [card for card in payload if _param_key(card) not in seen_params]
+                for card in fresh:
+                    seen_params.add(_param_key(card))
+                unique, duplicates = dedupe_candidates(fresh)
                 if len(unique) < 2:
-                    llm_error = (f"LLM 候选去重后仅 {len(unique)} 组参数"
+                    llm_error = (f"第 {round_index + 1} 轮去重/去旧后仅 {len(unique)} 组新参数"
                                  f"（重复 {duplicates}），低于最低多样性 2")
-                else:
-                    trials = _run_strategy_trials(unique, values, cfg, cfg_dict,
-                                                  args, static_replicas)
-                    selected_trial, acceptance, baseline_trial = _select_with_gates(
-                        trials, args)
-                    if baseline_trial is not None:
-                        baseline_metrics = dict(baseline_trial["median"])
-                    if selected_trial is not None:
-                        card, _ = parse_card(selected_trial["strategy"])
-                        if card is not None:
-                            chosen_card = card
-                            hints = card.to_hints()
-                            selected_metrics = dict(selected_trial["median"])
-                    if chosen_card is None:
-                        llm_error = llm_error or str(acceptance.get("reason", ""))
-                    if not args.quiet:
-                        print(f"  [llm] 策略搜索 (model={advisor.cfg.model}, "
-                              f"features={args.llm_feature_mode}, "
-                              f"seeds={len(_eval_seeds(args.seed, args.llm_eval_seeds))}):")
-                        for trial in trials:
-                            m = trial.get("median", {})
-                            comp = trial.get("compliance", {})
-                            print(f"        {trial['origin']:<7s} "
-                                  f"{trial['strategy']['strategy_id']:<22s} "
-                                  f"viol={m.get('slo_violation_rate_pct', float('nan')):6.2f}% "
-                                  f"cost={m.get('cost_per_1k_requests', float('nan')):6.2f} "
-                                  f"score={m.get('composite_score', float('nan')):6.2f} "
-                                  f"compliant={comp.get('count')}/{comp.get('runs')}")
-                        print(f"        -> {'选中 ' + chosen_card.strategy_id if chosen_card else '回退默认 AI-MAPE'}"
-                              f"（{acceptance.get('reason', '')}）")
-            else:
-                llm_error = str(payload.get("error", payload))[:200] if isinstance(payload, dict) else str(payload)[:200]
-                if not args.quiet:
-                    print(f"  [llm] 策略搜索失败，回退默认 AI-MAPE：{llm_error[:120]}")
+                    round_records.append({"round": round_index + 1, "candidates": [],
+                                          "trials": [], "acceptance": {},
+                                          "feedback_summary": feedback,
+                                          "retry_triggered": False,
+                                          "error": llm_error})
+                    break
+
+                trials = _run_strategy_trials(unique, values, cfg, cfg_dict,
+                                              args, static_replicas)
+                selected_trial, acceptance, baseline_trial = _select_with_gates(trials, args)
+                retry_needed = (selected_trial is None and round_index + 1 < max_rounds)
+                round_records.append({
+                    "round": round_index + 1,
+                    "candidates": [trial["strategy"] for trial in trials],
+                    "trials": trials,
+                    "acceptance": acceptance,
+                    "feedback_summary": feedback,
+                    "retry_triggered": retry_needed,
+                    "error": None,
+                })
+                if selected_trial is not None:
+                    break
+                if retry_needed:
+                    feedback = _build_feedback(features, baseline_trial, acceptance,
+                                               args, int(args.seed))
+
+            if baseline_trial is not None:
+                baseline_metrics = dict(baseline_trial["median"])
+            if selected_trial is not None:
+                card, _ = parse_card(selected_trial["strategy"])
+                if card is not None:
+                    chosen_card = card
+                    hints = card.to_hints()
+                    selected_metrics = dict(selected_trial["median"])
+            if chosen_card is None and not llm_error:
+                llm_error = str(acceptance.get("reason", "")) or "没有候选通过接受门槛"
+            trials = round_records[-1]["trials"] if round_records else []
+
+            if not args.quiet:
+                print(f"  [llm] 策略搜索 (model={advisor.cfg.model}, "
+                      f"features={args.llm_feature_mode}, rounds={len(round_records)}/{max_rounds}, "
+                      f"seeds={len(_eval_seeds(args.seed, args.llm_eval_seeds))}):")
+                for record in round_records:
+                    print(f"      round {record['round']}: "
+                          f"candidates={len(record['trials'])} "
+                          f"retry={record['retry_triggered']}")
+                    for trial in record["trials"]:
+                        m = trial.get("median", {})
+                        comp = trial.get("compliance", {})
+                        print(f"        {trial['origin']:<7s} "
+                              f"{trial['strategy']['strategy_id']:<22s} "
+                              f"cost={m.get('cost_per_1k_requests', float('nan')):6.2f} "
+                              f"score={m.get('composite_score', float('nan')):6.2f} "
+                              f"compliant={comp.get('count')}/{comp.get('runs')}")
+                print(f"        -> {'选中 ' + chosen_card.strategy_id if chosen_card else '回退默认 AI-MAPE'}"
+                      f"（{llm_error or acceptance.get('reason', '')}）")
 
     # ---------------- 4. 并行运行四组控制器 ----------------
 
@@ -656,6 +776,11 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
             "acceptance_reason": acceptance.get("reason"),
             "selection": acceptance,
             "eval_seeds": list(_eval_seeds(args.seed, args.llm_eval_seeds)),
+            "rounds_used": len(round_records),
+            "max_rounds": int(max_rounds),
+            "total_llm_calls": int(llm_calls),
+            "rounds": [{key: value for key, value in record.items() if key != "trials"}
+                       for record in round_records],
             "fallback_default": chosen_card is None,
             "fallback_card": default_card().to_dict() if chosen_card is None else None,
             "error": llm_error,
@@ -666,6 +791,7 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
             os.path.join(args.outdir, "llm_trials.json"),
             {"mode": llm_mode, "feature_mode": args.llm_feature_mode,
              "model": record["model"], "slo_budget_pct": args.slo_budget,
+             "rounds": round_records,
              "trials": trials})
 
     paths: Dict[str, str] = {
