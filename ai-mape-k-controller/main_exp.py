@@ -132,7 +132,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--profile", default="composite",
                    help=f"流量形态：composite 或 {list(TRAFFIC_KINDS)}")
-    p.add_argument("--traffic-csv", default=None, help="从 CSV 载入已生成流量（优先于 --profile）")
+    p.add_argument("--traffic-csv", default=None,
+                   help="从 CSV 载入已生成流量（优先于 --profile）；"
+                        "支持内部格式 step,arrival_rps 与阿里云 PTS 导出格式")
+    p.add_argument("--src-step-seconds", type=float, default=None,
+                   help="外部流量 CSV 的原始采样间隔（秒）；默认由时间列自动推断，"
+                        "如 PTS 的 1s 导出可传 1")
+    p.add_argument("--traffic-column", default=None,
+                   help="外部流量 CSV 的流量列名（自动识别有歧义时显式指定，如 RPS）")
+    p.add_argument("--traffic-source", choices=("builtin", "alibaba_pts", "auto"),
+                   default="auto",
+                   help="流量来源：builtin 用内置形态，alibaba_pts 读 PTS 导出，"
+                        "auto 按是否提供流量文件决定（默认）")
+    p.add_argument("--traffic-file", default=None,
+                   help="外部真实流量文件路径（与 --traffic-csv 等价，二选一）")
     p.add_argument("--steps", type=int, default=720, help="仿真周期数")
     p.add_argument("--step-seconds", type=float, default=5.0, help="单控制周期时长（秒）")
     p.add_argument("--seed", type=int, default=42, help="随机种子（流量与噪声）")
@@ -160,7 +173,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                    help=f"服务商预设：{list(PROVIDER_PRESETS)}")
     p.add_argument("--llm-base-url", default=None, help="OpenAI 兼容端点 Base URL")
     p.add_argument("--llm-model", default=None, help="模型名称")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+
+    # 流量来源互斥校验：文件参数二选一，且与 builtin / alibaba_pts 语义一致
+    if args.traffic_csv and args.traffic_file:
+        p.error("--traffic-csv 与 --traffic-file 只能提供一个（两者等价）")
+    if args.traffic_source == "builtin" and (args.traffic_csv or args.traffic_file):
+        p.error("--traffic-source builtin 不能与 --traffic-csv/--traffic-file 同时使用")
+    if args.traffic_source == "alibaba_pts" and not (args.traffic_csv or args.traffic_file):
+        p.error("--traffic-source alibaba_pts 需要 --traffic-file 或 --traffic-csv")
+    return args
 
 
 def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
@@ -168,9 +190,15 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
 
     # ---------------- 1. 预生成并落盘流量 ----------------
     scenario = make_scenario(profile=args.profile, steps=args.steps, seed=args.seed,
-                             step_seconds=args.step_seconds, csv_path=args.traffic_csv)
+                             step_seconds=args.step_seconds, csv_path=args.traffic_csv,
+                             src_step_seconds=args.src_step_seconds,
+                             traffic_column=args.traffic_column,
+                             source=args.traffic_source,
+                             traffic_file=args.traffic_file)
     os.makedirs(args.outdir, exist_ok=True)
     traffic_csv = scenario.save_csv(os.path.join(args.outdir, "traffic.csv"))
+    traffic_manifest = os.path.join(args.outdir, "traffic_manifest.json")
+    scenario.to_manifest(traffic_manifest)
     values = scenario.values
 
     # ---------------- 2. 实验配置 ----------------
@@ -286,6 +314,7 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
 
     paths: Dict[str, str] = {
         "traffic": traffic_csv,
+        "manifest": traffic_manifest,
         "summary_csv": summary_csv,
         "summary_json": summary_json,
         "traces": ";".join(traces),

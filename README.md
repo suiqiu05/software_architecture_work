@@ -31,7 +31,7 @@
 | `plan.py` | **P** 环节：四类规划器，把分析结论转成副本数决策 |
 | `execute.py` | **E** 环节：仿真执行器 / kubectl 真实集群执行器（同一接口） |
 | `controller_pool.py` | 四组控制器的封装与统一接口 `observe()` / `decide()` |
-| `traffic_generator.py` | 8 种负载形态 + composite 组合 + CSV 流量回放 |
+| `traffic_generator.py` | 8 种负载形态 + composite 组合 + CSV 流量回放（含阿里云 PTS 导出适配） |
 | `evaluator.py` | 采集服务质量（SLO 违反率、p95）、资源成本、预测误差并落盘 |
 | `visual_compare.py` | 输出 `comparison.png`（四组叠加对比）与 `forecast_error.png`（预测误差专项） |
 | `webui.py` + `web/index.html` | 零第三方依赖的 Web 操作控制台（标准库 `http.server`） |
@@ -73,6 +73,40 @@ python main_exp.py --traffic-csv my.csv         # 回放真实流量
 常用参数：`--profile`(steady/diurnal/burst/random_walk/staircase/ramp/oscillation/spike/composite)、
 `--steps`、`--seed`、`--slo`、`--pod-capacity`、`--workers`、`--outdir`、`--no-plot`、`--llm`；
 评分口径：`--slo-budget`（违反率预算，默认 5%）、`--w-quality`（默认 0.7）、`--w-cost`（默认 0.3）。
+
+#### 接入外部真实流量（阿里云 PTS 导出）
+
+做真实流量回放时，直接把 PTS 导出的 CSV 交给 `--traffic-csv`，无需手工改成内部格式：
+
+```bash
+python main_exp.py --traffic-csv pts_export.csv
+python main_exp.py --traffic-csv pts_export.csv --src-step-seconds 1
+```
+
+- 内部格式 `step,arrival_rps`（一行一个控制周期）行为完全不变；
+- 外部格式：自动跳过报告标题行定位表头，识别时间列与速率列（`RPS` / `QPS` / `TPS` /
+  `请求数/s` / `平均RPS` 等），也支持 `请求数` 计数列（累计型自动差分）；
+- 容错：逗号 / 分号 / 制表符分隔均可，编码支持 UTF-8(BOM) / GBK / UTF-16，无表头
+  （首行即数据）也能识别；数值必须是完整数字，`2026-11-28 14:00:00` 这类时间串不会被
+  截成 `2026`；
+- 采样粒度优先由时间列推断，推断失败时用 `--src-step-seconds` 指定；1s 导出会按
+  `--step-seconds`（默认 5s）取均值聚合，等价于“窗口内总请求 / 窗口时长”；
+- 列名识别不了或有歧义时，用 `--traffic-column RPS` 显式指定流量列；仍失败时会报错
+  并打印实际表头与候选数值列；
+- `.xlsx` / HTML 报表会直接提示“请另存为 CSV”，不会被当成 CSV 解析出垃圾数据。
+
+对外 API 与验收：
+
+```python
+from traffic_generator import load_alibaba_pts
+sc = load_alibaba_pts("pts.csv")        # → TrafficScenario
+sc.source_meta                          # 识别到的列 / 源粒度 / 重采样方向 / 跳过行数
+sc.to_manifest("manifest.json")         # 溯源清单：来源口径 + 统计量
+```
+
+导入期强校验（**不静默通过**）：重复时间、时间倒序、负值、长缺口（间隔 > 源粒度×3）
+一律抛 `ValueError`；源粒度比控制周期粗时插值**上采样**（10s 数据接 5s 周期 → 长度翻倍）。
+回归用例：`python tests/test_pts_adapter.py`（11 例，无需 pytest）。
 
 结果默认输出在脚本所在目录的 `results/`（不污染当前工作目录）：`comparison.csv/json`、
 `trace_*.csv`、两张 PNG 与 `comparison` 指标摘要。
