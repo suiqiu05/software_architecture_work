@@ -110,7 +110,12 @@ def _run_job_inner(job_id: str, payload: Dict[str, Any]) -> None:
         "slo": float(payload.get("slo", 300.0)),
         "pod_capacity": float(payload.get("pod_capacity", 60.0)),
         "workers": int(payload.get("workers", 1)),
-        "use_llm": bool(payload.get("use_llm", False)),
+        "llm_mode": str(payload.get("llm_mode")
+                        or ("advise" if payload.get("use_llm") else "off")),
+        "llm_retries": int(payload.get("llm_retries", 1)),
+        "llm_candidates": int(payload.get("llm_candidates", 3)),
+        "llm_feature_mode": str(payload.get("llm_feature_mode", "causal")),
+        "llm_prefix_steps": payload.get("llm_prefix_steps"),
     }
     with _JOBS_LOCK:
         _JOBS[job_id].update({"status": "running",
@@ -133,7 +138,20 @@ def _run_job_inner(job_id: str, payload: Dict[str, Any]) -> None:
         ns.pod_capacity = float(payload.get("pod_capacity", 60.0))
         ns.no_plot = False
         ns.quiet = False
+        llm_mode = str(payload.get("llm_mode")
+                       or ("advise" if payload.get("use_llm") else "off"))
+        if llm_mode not in ("off", "advise", "search"):
+            raise ValueError(f"不支持的 llm_mode: {llm_mode}")
+        ns.llm_mode = llm_mode
         ns.llm = bool(payload.get("use_llm", False))
+        ns.llm_retries = max(0, min(2, int(payload.get("llm_retries", 1))))
+        ns.llm_candidates = max(2, min(4, int(payload.get("llm_candidates", 3))))
+        feature_mode = str(payload.get("llm_feature_mode", "causal"))
+        if feature_mode not in ("full", "causal"):
+            raise ValueError(f"不支持的 llm_feature_mode: {feature_mode}")
+        ns.llm_feature_mode = feature_mode
+        prefix = payload.get("llm_prefix_steps")
+        ns.llm_prefix_steps = int(prefix) if prefix not in (None, "") else None
         ns.llm_provider = payload.get("llm_provider") or None
         ns.llm_base_url = payload.get("llm_base_url") or None
         ns.llm_model = payload.get("llm_model") or None

@@ -32,6 +32,9 @@
 | `execute.py` | **E** 环节：仿真执行器 / kubectl 真实集群执行器（同一接口） |
 | `controller_pool.py` | 四组控制器的封装与统一接口 `observe()` / `decide()` |
 | `traffic_generator.py` | 8 种负载形态 + composite 组合 + CSV 流量回放（含阿里云 PTS 导出适配） |
+| `traffic_source.py` | PTS/外部 CSV 解析、时间轴校验、缺口处理与双向重采样 |
+| `workload_features.py` | LLM 因果/全量流量特征提取 |
+| `strategy_card.py` | 结构化策略候选、安全参数钳制、去重与选择门槛 |
 | `evaluator.py` | 采集服务质量（SLO 违反率、p95）、资源成本、预测误差并落盘 |
 | `visual_compare.py` | 输出 `comparison.png`（四组叠加对比）与 `forecast_error.png`（预测误差专项） |
 | `webui.py` + `web/index.html` | 零第三方依赖的 Web 操作控制台（标准库 `http.server`） |
@@ -205,13 +208,14 @@ needed = ceil( upper(≤1.5×point) × margin(1.05~1.35) / (pod_capacity × targ
 ### 大模型：三种模式与公平性边界
 
 大模型**不进控制环**：5s 实时控制始终由本地在线学习（Hedge 集成 + 自适应安全边际）完成，
-控制周期内不发起任何网络调用。LLM 只在实验**开始前**被调用一次，负责低频的策略选择。
+控制周期内不发起任何网络调用。LLM 只在实验**开始前**被低频调用，负责策略选择；
+`search` 模式的调用次数有硬上限 `1 + --llm-retries`，默认最多 2 次。
 
 | 模式 | 行为 | 参数 |
 |---|---|---|
 | `off`（默认） | 完全不调用 LLM | `--llm-mode off` |
 | `advise` | 单次提示，建议一组 margin / target_util / horizon | `--llm-mode advise` 或旧的 `--llm` |
-| `search` | 一次生成 2~4 个 `StrategyCard` 候选，逐个评估后选优 | `--llm-mode search --llm-candidates 3` |
+| `search` | 每轮生成 2~4 个 `StrategyCard`，评估后限次反馈再提案 | `--llm-mode search --llm-candidates 3 --llm-retries 1` |
 
 `search` 的流程（全部离线）：
 
@@ -270,6 +274,9 @@ base/median uplift、成本增幅、合规率、拒绝原因、当前门槛）�
 causal/full 模式、失败原因）、`outdir/llm_trials.json`（每个候选的试验指标）。
 Key 永不写入任何产物。未配置 Key、超时、返回非法 JSON 或候选不合格时，自动回退默认
 AI-MAPE 参数并照常完成实验（`fallback_default=true`）。
+
+真实 DeepSeek 验证结果、反馈轮次效果和限制见
+[`ai-mape-k-controller/VALIDATION.md`](ai-mape-k-controller/VALIDATION.md)。
 
 ### 可移植性
 
