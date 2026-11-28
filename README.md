@@ -255,6 +255,17 @@ LLM 候选必须**同时**满足：合规次数达标、中位综合分 ≥ 基�
 > 这是**离线样本内搜索**：候选比较与接受判定都用完整目标轨迹回放，结论只对这段
 > 回放流量的样本成立，不能声称在线可用。
 
+**反馈式再提案（offline refinement）**：若某一轮 LLM 候选全部被门槛拒绝，会把
+**紧凑评估反馈**（流量特征摘要、默认基线的 base/median 指标、每个被拒候选的参数与
+base/median uplift、成本增幅、合规率、拒绝原因、当前门槛）交回模型，请它避开已试
+参数再提一批。调用预算是硬上限：`--llm-retries`（默认 1，钳制 0~2），总轮数 ≤
+1+retries；一旦某轮出现通过者立即停止，不做多余调用；达到上限仍无通过者则
+`fallback_default=true`、`applied_hints={}`。跨轮会累计已见参数组合，重试轮不得
+重复前轮候选；网络错误 / 无 Key / 非法 JSON 只安全回退，不会无限重试。反馈内容
+不含 API Key、文件内容或原始轨迹。产物 `llm_strategy.json` / `llm_trials.json`
+按 `rounds` 结构记录每轮候选、replicates、aggregate、acceptance、feedback_summary、
+是否触发 retry，以及 `rounds_used` / `total_llm_calls`。
+
 产物：`outdir/llm_strategy.json`（候选、选中策略、应用后参数、选择依据、模型名、
 causal/full 模式、失败原因）、`outdir/llm_trials.json`（每个候选的试验指标）。
 Key 永不写入任何产物。未配置 Key、超时、返回非法 JSON 或候选不合格时，自动回退默认

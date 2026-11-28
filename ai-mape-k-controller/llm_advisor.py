@@ -209,9 +209,13 @@ SLO p95={config.get('slo_latency_ms', 300):.0f} ms, 控制周期={config.get('st
 
     # ---------------- 1b) 实验前：结构化策略候选（离线搜索） ----------------
     def suggest_strategies(self, features: Dict[str, Any], config: Dict[str, float],
-                           profile: str = "composite", n_candidates: int = 3
+                           profile: str = "composite", n_candidates: int = 3,
+                           feedback: Optional[Dict[str, Any]] = None
                            ) -> Tuple[bool, Any]:
         """给出 2~4 个结构化策略候选；任何非法输出都返回 (False, 说明)。
+
+        `feedback` 可选：上一轮被拒候选的紧凑评估反馈（不含 Key/文件内容/原始轨迹），
+        用于离线再提案。不传时行为与旧调用完全一致。
 
         只做**低频策略选择**：不参与逐周期数值预测，也不会被控制环调用。
         """
@@ -222,11 +226,20 @@ SLO p95={config.get('slo_latency_ms', 300):.0f} ms, 控制周期={config.get('st
         spec = _param_spec()
         compact = {key: (round(value, 4) if isinstance(value, float) else value)
                    for key, value in features.items()}
+        feedback_block = ""
+        if feedback:
+            packed = json.dumps(feedback, ensure_ascii=False, sort_keys=True)[:2000]
+            feedback_block = (
+                "\n上一轮候选全部未通过接受门槛，评估反馈如下（JSON）：\n"
+                f"{packed}\n"
+                "请换一组不同的参数组合（不要重复反馈里的 margin/target_util/horizon），"
+                "并针对拒绝原因改进。\n")
         prompt = f"""你是 Kubernetes 弹性伸缩的策略选择器。给你一段回放流量的**离线特征**，\
 请给出 {count} 个候选控制策略（{MIN_CANDIDATES}~{MAX_CANDIDATES} 个之间），只输出 JSON。
 
 流量形态: {profile}
 特征(JSON): {json.dumps(compact, ensure_ascii=False, sort_keys=True)}
+{feedback_block}
 系统: 单副本吞吐={config.get('pod_capacity_rps', 60):.0f} rps, \
 SLO p95={config.get('slo_latency_ms', 300):.0f} ms, 控制周期={config.get('step_seconds', 5):.0f} s, \
 冷启动={config.get('startup_steps', 2)} 个周期, 副本上限={config.get('max_replicas', 40)}
