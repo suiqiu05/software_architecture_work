@@ -128,9 +128,34 @@
         <select id="workers"><option>1</option><option>2</option><option>3</option><option>4</option></select>
       </div>
     </div>
-    <div class="row">
-      <label class="switch"><input type="checkbox" id="use_llm">启用大模型顾问（需先配置 Key）</label>
+    <div class="grid" style="margin-top:14px">
+      <div class="field"><label>大模型模式</label>
+        <select id="llm_mode">
+          <option value="off">关闭</option>
+          <option value="advise">单次建议</option>
+          <option value="search">候选搜索 + 反馈再提案</option>
+        </select>
+      </div>
+      <div class="field"><label>搜索重试轮数（0~2）</label>
+        <input id="llm_retries" type="number" value="1" min="0" max="2">
+      </div>
+      <div class="field"><label>每轮候选数（2~4）</label>
+        <input id="llm_candidates" type="number" value="3" min="2" max="4">
+      </div>
+      <div class="field"><label>LLM 特征口径</label>
+        <select id="llm_feature_mode">
+          <option value="causal">causal（仅前导窗口）</option>
+          <option value="full">full（整段轨迹，仅离线）</option>
+        </select>
+      </div>
+      <div class="field"><label>因果前缀步数（留空=前 20%）</label>
+        <input id="llm_prefix_steps" type="number" min="1" placeholder="自动">
+      </div>
     </div>
+    <p class="hint" style="margin:10px 0 0">
+      策略搜索本身是离线样本内优化，Web 结果中的
+      <code>online_claim_allowed=false</code> 表示不能将其描述为在线因果决策。
+    </p>
   </section>
 
   <!-- ③ 运行与结果 -->
@@ -165,6 +190,25 @@ const RUN_TIMEOUT_MS = 10 * 60 * 1000;   // 单次实验最长等待 10 分钟
 const MAX_JOB_FAIL = 8;                  // 服务可达时，容忍的任务查询失败次数
 const MAX_PING_FAIL = 6;                 // 连续探活失败达此值才判定"服务掉线"
 
+/* 服务端不可达时仍可展示预设，避免从静态预览打开页面时下拉框为空。
+   连接控制台后会用 /api/config 返回的数据覆盖。 */
+const FALLBACK_PROVIDERS = {
+  "OpenAI": {base_url: "https://api.openai.com/v1", model: "gpt-4o-mini"},
+  "DeepSeek": {base_url: "https://api.deepseek.com/v1", model: "deepseek-chat"},
+  "Moonshot (Kimi)": {base_url: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k"},
+  "阿里云百炼(兼容)": {
+    base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus",
+  },
+  "智谱 GLM": {base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash"},
+  "本地 Ollama": {base_url: "http://localhost:11434/v1", model: "qwen2.5:7b"},
+};
+const FALLBACK_PROFILES = [
+  "composite", "steady", "diurnal", "burst", "random_walk",
+  "staircase", "ramp", "oscillation", "spike",
+];
+let PROVIDERS = FALLBACK_PROVIDERS;
+
 /* [字段, 表头, 小数位, 优劣方向]：down = 越小越好，up = 越大越好（最优值标绿） */
 const METRICS = [
   ["slo_violation_rate_pct","SLO违反率 %",2,"down"],
@@ -187,6 +231,32 @@ const METRICS = [
    服务端已开放 CORS，跨域请求可正常工作。 */
 let API = "";
 function url(p){ return API ? API + p : p; }
+
+function renderProviders(providers, selected){
+  const prov = $("provider");
+  prov.innerHTML = '<option value="">自定义</option>' +
+    Object.keys(providers || {}).map(k => {
+      const option = document.createElement("option");
+      option.value = k;
+      option.textContent = k;
+      return option.outerHTML;
+    }).join("");
+  if (selected && providers && providers[selected]) prov.value = selected;
+}
+
+function renderProfiles(profiles, selected){
+  const list = Array.isArray(profiles) && profiles.length ? profiles : FALLBACK_PROFILES;
+  $("profile").innerHTML = list.map(k => {
+    const option = document.createElement("option");
+    option.value = k;
+    option.textContent = k;
+    return option.outerHTML;
+  }).join("");
+  if (selected && list.includes(selected)) $("profile").value = selected;
+}
+
+renderProviders(FALLBACK_PROVIDERS, "OpenAI");
+renderProfiles(FALLBACK_PROFILES, "composite");
 
 async function detectAPI(){
   const cands = [];
@@ -256,6 +326,8 @@ function fmt(v, d){
 
 /* ---------- 初始化 ---------- */
 async function init(){
+  renderProviders(PROVIDERS, $("provider").value);
+  renderProfiles(FALLBACK_PROFILES, $("profile").value);
   // 先探测控制台真实地址；若页面是经静态副本打开的，自动切换到控制台端口
   const base = await detectAPI();
   if (!base){
@@ -266,12 +338,18 @@ async function init(){
   }
   setDiag();
 
-  const cfg = await api("/api/config");
-  const prov = $("provider");
-  prov.innerHTML = '<option value="">自定义</option>' +
-    Object.keys(cfg.providers).map(k => `<option value="${k}">${k}</option>`).join("");
-  $("profile").innerHTML = ['composite', ...cfg.traffic_kinds]
-    .map(k => `<option value="${k}">${k}</option>`).join("");
+  let cfg;
+  try{
+    cfg = await api("/api/config");
+  }catch(e){
+    setDiag("读取配置失败：" + (e && e.message ? e.message : e));
+    return;
+  }
+  if (cfg.providers && Object.keys(cfg.providers).length){
+    PROVIDERS = cfg.providers;
+    renderProviders(PROVIDERS, $("provider").value);
+  }
+  renderProfiles(['composite', ...(cfg.traffic_kinds || [])], $("profile").value);
   $("base_url").value = cfg.llm.base_url || "";
   $("model").value = cfg.llm.model || "";
   if (cfg.llm.configured) setBadge($("key_status"), "已配置 " + cfg.llm.api_key_masked, "ok");
@@ -314,8 +392,7 @@ async function resumeRunningJob(){
 
 $("provider").addEventListener("change", async e => {
   const name = e.target.value; if (!name) return;
-  const cfg = await api("/api/config");
-  const p = cfg.providers[name]; if (!p) return;
+  const p = PROVIDERS[name]; if (!p) return;
   $("base_url").value = p.base_url; $("model").value = p.model;
 });
 
@@ -381,14 +458,16 @@ $("btn_retry").addEventListener("click", async () => {
 
 function metaLine(params, elapsed){
   if (!params) return "";
+  const llmMode = params.llm_mode || (params.use_llm ? "advise" : "off");
   const p = [
     "形态 " + (params.profile || "-"),
     "步数 " + (params.steps ?? "-"),
     "种子 " + (params.seed ?? "-"),
     "SLO " + (params.slo ?? "-") + " ms",
     "并行 " + (params.workers ?? "-"),
-    "LLM " + (params.use_llm ? "开" : "关"),
+    "LLM " + llmMode,
   ];
+  if (llmMode === "search") p.push("重试 " + (params.llm_retries ?? 0));
   if (elapsed !== undefined && elapsed !== null) p.push("耗时 " + elapsed + " s");
   return p.join(" · ");
 }
@@ -412,7 +491,11 @@ $("btn_run").addEventListener("click", async () => {
     pod_capacity: +$("pod_capacity").value,
     static_replicas: $("static_replicas").value ? +$("static_replicas").value : null,
     workers: +$("workers").value,
-    use_llm: $("use_llm").checked,
+    llm_mode: $("llm_mode").value,
+    llm_retries: +$("llm_retries").value,
+    llm_candidates: +$("llm_candidates").value,
+    llm_feature_mode: $("llm_feature_mode").value,
+    llm_prefix_steps: $("llm_prefix_steps").value ? +$("llm_prefix_steps").value : null,
     llm_base_url: $("base_url").value.trim(),
     llm_model: $("model").value.trim(),
   };
@@ -591,6 +674,7 @@ function renderLinks(job){
   const items = [
     ["指标 CSV", p.summary_csv], ["完整 JSON", p.summary_json],
     ["回放流量", p.traffic], ["LLM 报告", p.report],
+    ["LLM 策略", p.llm_strategy], ["LLM 试验", p.llm_trials],
   ].filter(x => x[1]);
   $("downloads").innerHTML = items
     .map(([n, u]) => `<a href="${url(u)}" target="_blank">${n} ↓</a>`).join("");
