@@ -341,6 +341,54 @@ class EnsembleAnalyzer(BaseAnalyzer):
         self._last_pred: Optional[float] = None
         self._warmup = 3
 
+    # ---------------- 受控先验（LLM 只影响初始权重） ----------------
+    def apply_prior(self, weights: Optional[Dict[str, float]] = None,
+                    season_period: Optional[float] = None) -> Dict[str, object]:
+        """设置集成预测器的**初始先验**；后续仍由 Hedge 在线学习更新。
+
+        - 只接受已知模型名的有限非负权重，归一化后写入；
+        - 同时把累计损失重置为 `-log(w)/η`，使 `w ∝ exp(-η·L)` 在该时刻复现先验；
+        - 之后每次 `observe()` 仍按真实损失正常更新，先验不会把权重锁死。
+        """
+        applied: Dict[str, object] = {}
+        names = [model.name for model in self.models]
+
+        if isinstance(weights, dict):
+            cleaned: Dict[str, float] = {}
+            for key, value in weights.items():
+                name = str(key).strip().lower()
+                if name not in names:
+                    continue
+                try:
+                    weight = float(value)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(weight) or weight < 0:
+                    continue
+                cleaned[name] = weight
+            total = sum(cleaned.values())
+            if total > 0:
+                normalized = {name: weight / total for name, weight in cleaned.items()}
+                self._weights = np.asarray([normalized.get(name, 0.0) for name in names],
+                                           dtype=float)
+                eta = max(float(self.eta), 1e-6)
+                self._cum_loss = -np.log(np.clip(self._weights, 1e-6, None)) / eta
+                applied["ensemble_prior"] = {k: round(v, 6)
+                                             for k, v in normalized.items()}
+
+        if season_period is not None:
+            try:
+                period = float(season_period)
+            except (TypeError, ValueError):
+                period = None
+            if period is not None and math.isfinite(period) and 8.0 <= period <= 720.0:
+                for model in self.models:
+                    if hasattr(model, "period"):
+                        model.period = float(period)
+                applied["season_period"] = int(round(period))
+
+        return applied
+
     # ---------------- 预测 ----------------
     def predict(self, knowledge: KnowledgeBase, horizon: int,
                 config: SystemConfig = DEFAULT_CONFIG) -> ForecastResult:

@@ -268,6 +268,23 @@ class AIMapeController(BaseController):
             self.horizon = int(max(spec["horizon"]["min"],
                                    min(spec["horizon"]["max"], h)))
             applied["horizon"] = self.horizon
+
+        # 可选：影响在线集成预测器的**初始先验**。
+        # 注意这只是实验开始前的一次性设置，控制周期内不会调用 LLM，后续权重仍由
+        # Hedge 在线学习更新，不会被锁定。
+        if "ensemble_prior" in hints or "season_period" in hints:
+            from analyze import EnsembleAnalyzer
+            analyzer = self.analyzer
+            if isinstance(analyzer, EnsembleAnalyzer):
+                prior_applied = analyzer.apply_prior(
+                    hints.get("ensemble_prior"), hints.get("season_period"))
+                applied.update(prior_applied)
+                if hints.get("ensemble_prior") and "ensemble_prior" not in prior_applied:
+                    applied["ensemble_prior_rejected"] = True
+                if hints.get("season_period") and "season_period" not in prior_applied:
+                    applied["season_period_rejected"] = True
+            else:
+                applied["ensemble_prior_rejected"] = "analyzer-not-ensemble"
         return applied
 
 

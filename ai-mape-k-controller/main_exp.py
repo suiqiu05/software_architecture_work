@@ -40,6 +40,8 @@ ensure_ready(entry="main_exp.py")
 
 DEFAULT_OUTDIR = os.path.join(HERE, "results")
 
+import json
+import statistics
 import numpy as np  # noqa: E402
 
 from analyze import forecast_report
@@ -50,8 +52,11 @@ from execute import SimulatedExecutor
 from knowledge import ControlStep, SystemConfig
 from llm_advisor import (ENV_KEY, PROVIDER_PRESETS, LLMAdvisor, mask_key)
 from monitor import ApplicationPlant, Monitor
+from strategy_card import (StrategyCard, default_card, dedupe_candidates,
+                           parse_card)
 from traffic_generator import TRAFFIC_KINDS, make_scenario
 from visual_compare import plot_all
+from workload_features import extract_features
 
 
 # --------------------------------------------------------------------------- #
@@ -123,6 +128,256 @@ def run_single_controller(key: str, traffic: Sequence[float], cfg_dict: Dict,
 
 
 # --------------------------------------------------------------------------- #
+# LLM 策略搜索（离线，绝不进入 5s 控制环）
+# --------------------------------------------------------------------------- #
+def _build_advisor(args: argparse.Namespace) -> LLMAdvisor:
+    """按 CLI 参数构造顾问客户端（Key 只从环境变量/Web 注入，CLI 不收明文）。"""
+    advisor = LLMAdvisor.from_env()
+    if args.llm_provider and args.llm_provider in PROVIDER_PRESETS:
+        preset = PROVIDER_PRESETS[args.llm_provider]
+        advisor.cfg.base_url = args.llm_base_url or preset["base_url"]
+        advisor.cfg.model = args.llm_model or preset["model"]
+    else:
+        if args.llm_base_url:
+            advisor.cfg.base_url = args.llm_base_url
+        if args.llm_model:
+            advisor.cfg.model = args.llm_model
+    return advisor
+
+
+def _strategy_hints(card: Dict[str, Any]) -> Dict[str, Any]:
+    """策略卡 → apply_hints 接受的形式（三个数值参数 + 可选集成先验/季节周期）。"""
+    hints: Dict[str, Any] = {"margin": float(card["margin"]),
+                             "target_util": float(card["target_util"]),
+                             "horizon": int(card["horizon"])}
+    prior = card.get("ensemble_prior")
+    if isinstance(prior, dict) and prior:
+        hints["ensemble_prior"] = {str(k): float(v) for k, v in prior.items()}
+    period = card.get("season_period")
+    if period:
+        hints["season_period"] = int(period)
+    return hints
+
+
+def _eval_seeds(base_seed: int, count: int) -> List[int]:
+    """K 个噪声种子：base、base+1000、base+2000…（流量不变，只换 plant/monitor 噪声）。"""
+    k = max(1, min(5, int(count)))
+    return [int(base_seed) + 1000 * index for index in range(k)]
+
+
+def _median_metrics(rows: Sequence[Dict[str, float]]) -> Dict[str, float]:
+    """逐指标取中位数（只对数值型、且在全部 replicate 中都存在的键）。"""
+    if not rows:
+        return {}
+    medians: Dict[str, float] = {}
+    for key in rows[0]:
+        values = []
+        for row in rows:
+            value = row.get(key)
+            if isinstance(value, (int, float)):
+                values.append(float(value))
+        if len(values) == len(rows) and values:
+            medians[key] = float(statistics.median(values))
+    return medians
+
+
+def _replicate_at(trial: Dict[str, Any], seed: int) -> Optional[Dict[str, float]]:
+    """取出某个 trial 中指定种子的复本指标（最终实验只跑 base seed，必须单独校验）。"""
+    for replicate in trial.get("replicates", []):
+        if int(replicate.get("seed", -1)) == int(seed):
+            return dict(replicate.get("metrics", {}))
+    return None
+
+
+def _run_strategy_trials(cards: Sequence[Dict[str, Any]], values: Sequence[float],
+                         cfg: SystemConfig, cfg_dict: Dict,
+                         args: argparse.Namespace,
+                         static_replicas: Optional[int]) -> List[Dict[str, object]]:
+    """默认基线 + LLM 候选，各自用 K 个噪声种子评估。
+
+    - 默认基线（origin=default）**每次都进候选池**，作为"不劣于默认"的参照；
+    - 同一 Evaluator 统一归一化，保证候选之间成本/分数口径一致；
+    - 返回逐候选的 replicates、中位数与 SLO 合规次数。
+    """
+    seeds = _eval_seeds(getattr(args, "seed", 42), getattr(args, "llm_eval_seeds", 3))
+    jobs: List[Dict[str, Any]] = [{
+        "job_id": "default",
+        "origin": "default",
+        "strategy": default_card().to_dict(),
+        "hints": None,
+    }]
+    for index, card in enumerate(cards):
+        jobs.append({"job_id": f"llm{index}",
+                     "origin": "llm",
+                     "strategy": card,
+                     "hints": _strategy_hints(card)})
+
+    trial_eval = Evaluator(cfg, slo_budget_pct=args.slo_budget,
+                           w_quality=args.w_quality, w_cost=args.w_cost)
+    runs: List[tuple] = []
+    for job in jobs:
+        for seed in seeds:
+            key = f"{job['job_id']}_s{seed}"
+            result = run_single_controller("ai_mape", values, cfg_dict, seed,
+                                           static_replicas, job["hints"])
+            trial_eval.begin_run(key, key, meta={"origin": job["origin"],
+                                                 "strategy_id": job["strategy"]["strategy_id"]})
+            for step in result["steps"]:  # type: ignore[union-attr]
+                trial_eval.record(key, ControlStep(**step))  # type: ignore[arg-type]
+            trial_eval.attach_forecast(key, result["forecast_pairs"],  # type: ignore[arg-type]
+                                       result["forecast_pairs_h1"])   # type: ignore[arg-type]
+            runs.append((key, job, seed))
+
+    summary = trial_eval.summary()
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for key, job, seed in runs:
+        bucket = grouped.setdefault(job["job_id"], {"job": job, "replicates": []})
+        bucket["replicates"].append({"seed": int(seed),
+                                     "metrics": dict(summary.get(key, {}))})
+
+    required = int(math.ceil(len(seeds) * 2.0 / 3.0))
+    trials: List[Dict[str, object]] = []
+    for bucket in grouped.values():
+        replicates = sorted(bucket["replicates"], key=lambda item: item["seed"])
+        metrics_rows = [dict(item["metrics"]) for item in replicates]
+        median = _median_metrics(metrics_rows)
+        compliant = sum(1 for row in metrics_rows
+                        if row.get("slo_violation_rate_pct", float("inf")) <= args.slo_budget)
+        trials.append({
+            "origin": bucket["job"]["origin"],
+            "strategy": bucket["job"]["strategy"],
+            "seeds": [item["seed"] for item in replicates],
+            "replicates": replicates,
+            "median": median,
+            "compliance": {
+                "count": int(compliant),
+                "runs": len(replicates),
+                "required": int(required),
+                "rate": round(compliant / max(1, len(replicates)), 4),
+            },
+        })
+    return trials
+
+
+def _select_with_gates(trials: Sequence[Dict[str, Any]],
+                       args: argparse.Namespace
+                       ) -> tuple:
+    """不劣于默认的接受门槛。
+
+    返回 (selected_trial | None, acceptance, baseline_trial | None)。只有某个 LLM
+    候选同时满足「SLO 合规次数 ≥ 2/3」「中位综合分 ≥ 基线 + min_uplift」「中位成本
+    增幅 ≤ 上限」时才会被返回；否则一律回退默认（不选"最不差的 LLM"）。
+    """
+    baseline = next((trial for trial in trials if trial["origin"] == "default"), None)
+    acceptance: Dict[str, Any] = {
+        "accepted": False,
+        "min_uplift": float(args.llm_min_uplift),
+        "max_cost_increase_pct": float(args.llm_max_cost_increase_pct),
+        "candidates": [],
+    }
+    if baseline is None:
+        acceptance["reason"] = "缺少默认基线候选"
+        return None, acceptance, None
+
+    base_median = baseline["median"]
+    base_score = float(base_median.get("composite_score", float("-inf")))
+    base_cost = float(base_median.get("cost_per_1k_requests", float("inf")))
+    base_seed = int(getattr(args, "seed", 42))
+
+    # 最终四控制器实验只跑 base seed，所以必须单独校验 base seed 复本：
+    # 中位数达标但 base seed 变差，等于"评估通过、上线劣化"。
+    default_base = _replicate_at(baseline, base_seed)
+    default_scores_by_seed = {int(rep["seed"]): float(
+        rep.get("metrics", {}).get("composite_score", float("nan")))
+        for rep in baseline.get("replicates", [])}
+
+    best = None
+    best_key = (float("-inf"), float("-inf"))
+    for trial in trials:
+        if trial["origin"] != "llm":
+            continue
+        median = trial["median"]
+        compliance = trial["compliance"]
+        reasons: List[str] = []
+
+        if compliance["count"] < compliance["required"]:
+            reasons.append(f"SLO 达标 {compliance['count']}/{compliance['runs']}，"
+                           f"低于要求 {compliance['required']}")
+
+        base_rep = _replicate_at(trial, base_seed)
+        if base_rep is None or default_base is None:
+            reasons.append(f"缺少 base seed={base_seed} 的复本，无法判定最终运行")
+            base_uplift = float("-inf")
+            base_cost_pct = float("inf")
+        else:
+            base_uplift = float(base_rep.get("composite_score", float("-inf"))) - \
+                float(default_base.get("composite_score", float("-inf")))
+            base_cost = float(base_rep.get("cost_per_1k_requests", float("inf")))
+            base_ref_cost = float(default_base.get("cost_per_1k_requests", float("inf")))
+            base_cost_pct = ((base_cost / base_ref_cost - 1.0) * 100.0
+                             if base_ref_cost > 0 else float("inf"))
+            if base_uplift + 1e-9 < float(args.llm_min_uplift):
+                reasons.append(f"base seed 综合分提升 {base_uplift:.2f} < 门槛 "
+                               f"{args.llm_min_uplift:.2f}")
+            if base_cost_pct > float(args.llm_max_cost_increase_pct) + 1e-9:
+                reasons.append(f"base seed 成本增幅 {base_cost_pct:.2f}% > 上限 "
+                               f"{args.llm_max_cost_increase_pct:.2f}%")
+
+        median_uplift = float(median.get("composite_score", float("-inf"))) - base_score
+        if median_uplift + 1e-9 < float(args.llm_min_uplift):
+            reasons.append(f"中位综合分提升 {median_uplift:.2f} < 门槛 "
+                           f"{args.llm_min_uplift:.2f}")
+
+        cost = float(median.get("cost_per_1k_requests", float("inf")))
+        median_cost_pct = (cost / base_cost - 1.0) * 100.0 if base_cost > 0 else float("inf")
+        if median_cost_pct > float(args.llm_max_cost_increase_pct) + 1e-9:
+            reasons.append(f"中位成本增幅 {median_cost_pct:.2f}% > 上限 "
+                           f"{args.llm_max_cost_increase_pct:.2f}%")
+
+        per_seed_uplift = {}
+        for rep in trial.get("replicates", []):
+            seed = int(rep["seed"])
+            score = float(rep.get("metrics", {}).get("composite_score", float("nan")))
+            ref = default_scores_by_seed.get(seed, float("nan"))
+            per_seed_uplift[str(seed)] = round(score - ref, 4)
+
+        record = {
+            "strategy_id": trial["strategy"]["strategy_id"],
+            "strategy": trial["strategy"],
+            "base_uplift_vs_default": round(base_uplift, 4),
+            "median_uplift_vs_default": round(median_uplift, 4),
+            "base_cost_increase_pct": round(base_cost_pct, 4),
+            "median_cost_increase_pct": round(median_cost_pct, 4),
+            "per_seed_uplift": per_seed_uplift,
+            "compliance": compliance,
+            "accepted": not reasons,
+            "reason": "; ".join(reasons) if reasons else "通过全部门槛",
+        }
+        acceptance["candidates"].append(record)
+        if not reasons and (base_uplift, median_uplift) > best_key:
+            best, best_key = trial, (base_uplift, median_uplift)
+
+    if best is None:
+        acceptance["reason"] = "没有 LLM 候选通过接受门槛，回退默认 AI-MAPE"
+        return None, acceptance, baseline
+
+    acceptance["accepted"] = True
+    acceptance["reason"] = "LLM 候选通过 SLO 合规、提升与成本三重门槛"
+    acceptance["selected_strategy_id"] = best["strategy"]["strategy_id"]
+    return best, acceptance, baseline
+
+
+def _write_json(path: str, payload: object) -> str:
+    """落盘 JSON（numpy 标量转 python 原生类型），不写入任何凭据。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2, default=float)
+    return path
+
+
+# --------------------------------------------------------------------------- #
 # 主流程
 # --------------------------------------------------------------------------- #
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -168,7 +423,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # 注意：此处**故意不提供** --api-key 参数——命令行参数会进入 shell history
     # 与进程列表，属于明文泄露。Key 请通过环境变量 AI_MAPE_LLM_API_KEY 或 Web 页面输入。
     p.add_argument("--llm", action="store_true",
-                   help="启用大模型顾问（参数建议 + 结论报告）")
+                   help="启用大模型顾问（等价于 --llm-mode advise，保留以兼容旧命令）")
+    p.add_argument("--llm-mode", choices=("off", "advise", "search"), default="off",
+                   help="大模型介入方式：off 不调用 / advise 单次参数建议 / search 离线策略搜索")
+    p.add_argument("--llm-candidates", type=int, default=3,
+                   help="search 模式请求的候选策略数（会被钳制到 2~4）")
+    p.add_argument("--llm-eval-seeds", type=int, default=3,
+                   help="每个候选的噪声种子数（1~5，默认 3）")
+    p.add_argument("--llm-min-uplift", type=float, default=0.5,
+                   help="接受 LLM 策略所需的最小综合分提升（相对默认基线）")
+    p.add_argument("--llm-max-cost-increase-pct", type=float, default=5.0,
+                   help="接受 LLM 策略允许的最大成本增幅（%%，相对默认基线）")
+    p.add_argument("--llm-feature-mode", choices=("full", "causal"), default="causal",
+                   help="特征口径：full 用整段轨迹（只能离线分析）/ causal 只用前导窗口")
+    p.add_argument("--llm-prefix-steps", type=int, default=None,
+                   help="causal 模式的前缀步数；缺省取轨迹前 20%%")
     p.add_argument("--llm-provider", default=None,
                    help=f"服务商预设：{list(PROVIDER_PRESETS)}")
     p.add_argument("--llm-base-url", default=None, help="OpenAI 兼容端点 Base URL")
@@ -227,28 +496,29 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
         print(f"  static group : {static_replicas} replicas (provisioned by peak×1.15)")
         print(f"  traffic file : {traffic_csv}")
 
-    # ---------------- 3. 可选：大模型顾问给出初始参数建议 ----------------
+    # ---------------- 3. 可选：大模型（off / advise / search） ----------------
+    # 三种模式的共同约束：LLM 只在实验开始前调用一次，控制周期内绝不触网。
+    cfg_dict = cfg.as_dict()
+    llm_mode = args.llm_mode if args.llm_mode != "off" else ("advise" if args.llm else "off")
     advisor: Optional[LLMAdvisor] = None
     hints: Optional[Dict[str, Any]] = None
-    if args.llm:
-        advisor = LLMAdvisor.from_env()
-        if args.llm_provider and args.llm_provider in PROVIDER_PRESETS:
-            preset = PROVIDER_PRESETS[args.llm_provider]
-            advisor.cfg.base_url = args.llm_base_url or preset["base_url"]
-            advisor.cfg.model = args.llm_model or preset["model"]
-        else:
-            if args.llm_base_url:
-                advisor.cfg.base_url = args.llm_base_url
-            if args.llm_model:
-                advisor.cfg.model = args.llm_model
+    features: Optional[Dict[str, object]] = None
+    chosen_card: Optional[StrategyCard] = None
+    trials: List[Dict[str, object]] = []
+    acceptance: Dict[str, object] = {}
+    baseline_metrics: Dict[str, float] = {}
+    selected_metrics: Optional[Dict[str, float]] = None
+    llm_error: Optional[str] = None
 
+    if llm_mode != "off":
+        advisor = _build_advisor(args)
         if not advisor.cfg.configured:
+            llm_error = f"未配置 API Key（环境变量 {ENV_KEY}）"
             if not args.quiet:
-                print(f"  [llm] 未检测到环境变量 {ENV_KEY}，跳过顾问环节"
-                      f"（CLI 不接受明文 Key，请用 Web 页面录入）")
+                print(f"  [llm] {llm_error}，回退默认 AI-MAPE 参数")
             advisor = None
-        else:
-            ok, sug = advisor.suggest_params(scenario.stats(), cfg.as_dict(), args.profile)
+        elif llm_mode == "advise":
+            ok, sug = advisor.suggest_params(scenario.stats(), cfg_dict, args.profile)
             if ok:
                 hints = sug
                 if not args.quiet:
@@ -257,14 +527,58 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
                     print(f"        margin={sug['margin']:.3f}, "
                           f"target_util={sug['target_util']:.3f}, "
                           f"horizon={sug['horizon']}")
-                    if sug.get("rationale"):
-                        print(f"        rationale: {sug['rationale']}")
             else:
+                llm_error = str(sug.get("error", ""))[:200]
                 if not args.quiet:
-                    print(f"  [llm] 参数建议失败，沿用默认参数：{sug.get('error', '')[:120]}")
+                    print(f"  [llm] 参数建议失败，沿用默认参数：{llm_error[:120]}")
+        else:
+            # search：LLM 出候选 → 同一段流量逐个评估 AI-MAPE → 硬约束选优
+            features = extract_features(values, mode=args.llm_feature_mode,
+                                        prefix_steps=args.llm_prefix_steps)
+            ok, payload = advisor.suggest_strategies(features, cfg_dict, args.profile,
+                                                     args.llm_candidates)
+            if ok:
+                unique, duplicates = dedupe_candidates(payload)
+                if len(unique) < 2:
+                    llm_error = (f"LLM 候选去重后仅 {len(unique)} 组参数"
+                                 f"（重复 {duplicates}），低于最低多样性 2")
+                else:
+                    trials = _run_strategy_trials(unique, values, cfg, cfg_dict,
+                                                  args, static_replicas)
+                    selected_trial, acceptance, baseline_trial = _select_with_gates(
+                        trials, args)
+                    if baseline_trial is not None:
+                        baseline_metrics = dict(baseline_trial["median"])
+                    if selected_trial is not None:
+                        card, _ = parse_card(selected_trial["strategy"])
+                        if card is not None:
+                            chosen_card = card
+                            hints = card.to_hints()
+                            selected_metrics = dict(selected_trial["median"])
+                    if chosen_card is None:
+                        llm_error = llm_error or str(acceptance.get("reason", ""))
+                    if not args.quiet:
+                        print(f"  [llm] 策略搜索 (model={advisor.cfg.model}, "
+                              f"features={args.llm_feature_mode}, "
+                              f"seeds={len(_eval_seeds(args.seed, args.llm_eval_seeds))}):")
+                        for trial in trials:
+                            m = trial.get("median", {})
+                            comp = trial.get("compliance", {})
+                            print(f"        {trial['origin']:<7s} "
+                                  f"{trial['strategy']['strategy_id']:<22s} "
+                                  f"viol={m.get('slo_violation_rate_pct', float('nan')):6.2f}% "
+                                  f"cost={m.get('cost_per_1k_requests', float('nan')):6.2f} "
+                                  f"score={m.get('composite_score', float('nan')):6.2f} "
+                                  f"compliant={comp.get('count')}/{comp.get('runs')}")
+                        print(f"        -> {'选中 ' + chosen_card.strategy_id if chosen_card else '回退默认 AI-MAPE'}"
+                              f"（{acceptance.get('reason', '')}）")
+            else:
+                llm_error = str(payload.get("error", payload))[:200] if isinstance(payload, dict) else str(payload)[:200]
+                if not args.quiet:
+                    print(f"  [llm] 策略搜索失败，回退默认 AI-MAPE：{llm_error[:120]}")
 
     # ---------------- 4. 并行运行四组控制器 ----------------
-    cfg_dict = cfg.as_dict()
+
     pool = build_controller_pool(cfg, static_replicas=static_replicas)
     keys = [k for k in DEFAULT_CONTROLLER_KEYS if k in pool]
 
@@ -312,12 +626,55 @@ def run_experiment(args: argparse.Namespace) -> Dict[str, object]:
     summary_json = ev.to_json(os.path.join(args.outdir, "comparison.json"))
     traces = ev.to_traces_csv(args.outdir)
 
+    llm_paths: Dict[str, str] = {}
+    if llm_mode != "off":
+        record = {
+            "mode": llm_mode,
+            "feature_mode": args.llm_feature_mode,
+            # 可见性口径：feature_visibility 说明 LLM 输入是否看了未来；
+            # selection_visibility 说明候选是怎么比较出来的（search 一律用完整目标轨迹回放）。
+            "feature_visibility": ("full_trace" if args.llm_feature_mode == "full"
+                                   else "causal_prefix"),
+            "selection_visibility": ("full_target_replay" if llm_mode == "search"
+                                     else "single_prompt_offline"),
+            "online_claim_allowed": False,
+            "causal_prefix_steps": (features or {}).get("window_steps"),
+            "model": (advisor.cfg.model if advisor is not None else None),
+            "llm_configured": bool(advisor is not None and advisor.cfg.configured),
+            "features": features or {},
+            "candidates_requested": int(args.llm_candidates),
+            "candidates": [t["strategy"] for t in trials],
+            "selected_strategy": chosen_card.to_dict() if chosen_card else None,
+            "applied_hints": hints or {},
+            "baseline_metrics": baseline_metrics,
+            "selected_metrics": selected_metrics,
+            "uplift_vs_default": (
+                round(float(selected_metrics.get("composite_score", 0.0))
+                      - float(baseline_metrics.get("composite_score", 0.0)), 4)
+                if selected_metrics and baseline_metrics else None),
+            "acceptance": acceptance,
+            "acceptance_reason": acceptance.get("reason"),
+            "selection": acceptance,
+            "eval_seeds": list(_eval_seeds(args.seed, args.llm_eval_seeds)),
+            "fallback_default": chosen_card is None,
+            "fallback_card": default_card().to_dict() if chosen_card is None else None,
+            "error": llm_error,
+        }
+        llm_paths["llm_strategy"] = _write_json(
+            os.path.join(args.outdir, "llm_strategy.json"), record)
+        llm_paths["llm_trials"] = _write_json(
+            os.path.join(args.outdir, "llm_trials.json"),
+            {"mode": llm_mode, "feature_mode": args.llm_feature_mode,
+             "model": record["model"], "slo_budget_pct": args.slo_budget,
+             "trials": trials})
+
     paths: Dict[str, str] = {
         "traffic": traffic_csv,
         "manifest": traffic_manifest,
         "summary_csv": summary_csv,
         "summary_json": summary_json,
         "traces": ";".join(traces),
+        **llm_paths,
     }
 
     # ---------------- 7. 出图 ----------------
