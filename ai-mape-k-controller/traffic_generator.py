@@ -7,17 +7,22 @@ traffic_generator.py —— 流量时序生成器（重构版）。
 2. **多形态**：内置 steady / diurnal / burst / random_walk / staircase / ramp /
    oscillation / spike 八种基元形态，并支持拼接为混合形态曲线；
 3. **可回放**：`TrafficReplay` 提供确定性逐周期取值，并支持 CSV 落盘与重载，
-   使 main_exp.py 能“先落盘、后回放”，跨进程共享同一份流量。
+   使 main_exp.py 能“先落盘、后回放”，跨进程共享同一份流量；
+4. **可接入真实流量**：`load_csv` 除内部格式 `step,arrival_rps` 外，也能识别
+   阿里云 PTS 等外部导出（时间列 + RPS/请求数列），并按控制周期聚合。
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
+
+from traffic_source import DEFAULT_GAP_FACTOR, load_series as _load_series
 
 # --------------------------------------------------------------------------- #
 # 形态注册表
@@ -43,6 +48,8 @@ class TrafficScenario:
     step_seconds: float = 5.0
     seed: int = 42
     phases: List[Dict[str, object]] = field(default_factory=list)  # 混合形态的分段说明
+    # 数据来源与处理口径（外部导入时记录列名/粒度/重采样方式，供 to_manifest 溯源）
+    source_meta: Dict[str, object] = field(default_factory=dict)
 
     # ---------------- 基本属性 ----------------
     @property
@@ -85,15 +92,89 @@ class TrafficScenario:
 
     @staticmethod
     def load_csv(path: str, name: Optional[str] = None,
-                 step_seconds: float = 5.0) -> "TrafficScenario":
-        steps: List[float] = []
-        with open(path, "r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                steps.append(float(row["arrival_rps"]))
+                 step_seconds: float = 5.0,
+                 src_step_seconds: Optional[float] = None,
+                 value_column: Optional[str] = None,
+                 time_column: Optional[str] = None,
+                 gap_factor: float = 2.0) -> "TrafficScenario":
+        """从 CSV 载入流量，兼容内部格式与外部导出格式。
+
+        - **内部格式** `step,arrival_rps`：一行就是一个控制周期，行为与旧版一致；
+        - **外部导出格式**（阿里云 PTS 等）：识别时间列与速率/计数列，校验负值 /
+          重复时间 / 长缺口，再按 `step_seconds` 重采样（1s→5s 下采样、10s→5s 上采样）。
+        """
+        return TrafficScenario._from_series(
+            path, name=name, step_seconds=step_seconds,
+            src_step_seconds=src_step_seconds, value_column=value_column,
+            time_column=time_column, gap_factor=gap_factor, source="csv")
+
+    @staticmethod
+    def load_alibaba_pts(path: str, name: Optional[str] = None,
+                         step_seconds: float = 5.0,
+                         src_step_seconds: Optional[float] = None,
+                         value_column: Optional[str] = None,
+                         time_column: Optional[str] = None,
+                         gap_factor: float = 2.0) -> "TrafficScenario":
+        """载入阿里云 PTS 导出的真实流量（与 load_csv 共用同一条解析/校验链路）。"""
+        return TrafficScenario._from_series(
+            path, name=name, step_seconds=step_seconds,
+            src_step_seconds=src_step_seconds, value_column=value_column,
+            time_column=time_column, gap_factor=gap_factor, source="alibaba_pts")
+
+    @staticmethod
+    def _from_series(path: str, *, name: Optional[str], step_seconds: float,
+                     src_step_seconds: Optional[float], value_column: Optional[str],
+                     time_column: Optional[str], gap_factor: float,
+                     source: str) -> "TrafficScenario":
+        values, meta = _load_series(path, step_seconds=step_seconds,
+                                    src_step_seconds=src_step_seconds,
+                                    value_column=value_column,
+                                    time_column=time_column,
+                                    gap_factor=gap_factor, source=source)
         base = name or os.path.splitext(os.path.basename(path))[0]
-        return TrafficScenario(name=base, values=np.asarray(steps, dtype=float),
-                               step_seconds=step_seconds, seed=-1)
+        return TrafficScenario(name=base, values=np.asarray(values, dtype=float),
+                               step_seconds=step_seconds, seed=-1,
+                               source_meta=meta)
+
+    def to_manifest(self, path: Optional[str] = None) -> Dict[str, object]:
+        """返回本段流量的清单（来源 / 口径 / 统计量），传 path 时同时写出 JSON。"""
+        manifest: Dict[str, object] = {
+            "manifest_version": 1,
+            "scenario": self.name,
+            "steps": self.steps,
+            "step_seconds": float(self.step_seconds),
+            "duration_min": round(self.duration_min, 4),
+            "seed": self.seed,
+            "source": dict(self.source_meta),
+            "stats": {key: round(float(value), 6)
+                      for key, value in self.stats().items()},
+        }
+        if path:
+            directory = os.path.dirname(os.path.abspath(path))
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle, ensure_ascii=False, indent=2)
+        return manifest
+
+
+# --------------------------------------------------------------------------- #
+# 外部真实流量入口（阿里云 PTS 等导出 CSV）
+# --------------------------------------------------------------------------- #
+# 解析、校验与重采样全部在 traffic_source.py 内完成（列识别 → 时间轴校验 →
+# 计数/速率归一 → 按控制周期重采样 → source_meta）。这里只保留对外入口，
+# 避免出现两套实现。
+def load_alibaba_pts(path: str, step_seconds: float = 5.0,
+                     src_step_seconds: Optional[float] = None,
+                     value_column: Optional[str] = None,
+                     time_column: Optional[str] = None,
+                     gap_factor: float = DEFAULT_GAP_FACTOR,
+                     name: Optional[str] = None) -> "TrafficScenario":
+    """载入阿里云 PTS 导出的真实流量，返回可直接回放的 TrafficScenario。"""
+    return TrafficScenario.load_alibaba_pts(
+        path, step_seconds=step_seconds, src_step_seconds=src_step_seconds,
+        value_column=value_column, time_column=time_column,
+        gap_factor=gap_factor, name=name)
 
 
 class TrafficReplay:
@@ -227,7 +308,9 @@ def generate_traffic(kind: str, steps: int = 720, seed: int = 42,
     rng = np.random.default_rng(seed)
     values = _GENERATORS[kind](steps, rng)
     return TrafficScenario(name=kind, values=np.asarray(values, dtype=float),
-                           step_seconds=step_seconds, seed=seed)
+                           step_seconds=step_seconds, seed=seed,
+                           source_meta={"source": "generator", "profile": kind,
+                                        "seed": seed, "steps": steps})
 
 
 # --------------------------------------------------------------------------- #
@@ -272,15 +355,51 @@ def build_composite_profile(steps: int = 720, seed: int = 42, step_seconds: floa
         for i, kind in enumerate(order)
     ]
     return TrafficScenario(name="composite", values=values,
-                           step_seconds=step_seconds, seed=seed, phases=phases)
+                           step_seconds=step_seconds, seed=seed, phases=phases,
+                           source_meta={"source": "generator", "profile": "composite",
+                                        "seed": seed, "steps": steps,
+                                        "segments": [p["kind"] for p in phases]})
 
 
 def make_scenario(profile: str = "composite", steps: int = 720, seed: int = 42,
                   step_seconds: float = 5.0,
-                  csv_path: Optional[str] = None) -> TrafficScenario:
-    """统一入口：支持内置形态、混合形态，或从 CSV 载入已落盘的流量。"""
-    if csv_path:
-        return TrafficScenario.load_csv(csv_path, name=profile, step_seconds=step_seconds)
+                  csv_path: Optional[str] = None,
+                  src_step_seconds: Optional[float] = None,
+                  traffic_column: Optional[str] = None,
+                  source: str = "auto",
+                  traffic_file: Optional[str] = None,
+                  time_column: Optional[str] = None,
+                  gap_factor: float = DEFAULT_GAP_FACTOR) -> TrafficScenario:
+    """统一入口：内置形态、混合形态，或外部真实流量文件。
+
+    `source` 取值：
+    - `builtin`      ：只生成内置形态，给了文件就报错；
+    - `alibaba_pts`  ：必须给文件，走 PTS 专用入口；
+    - `auto`（默认） ：有文件就按文件载入（内部格式/外部格式自动识别），否则生成。
+    `traffic_file` 与 `csv_path` 等价且只能给一个。
+    """
+    if traffic_file and csv_path:
+        raise ValueError("traffic_file 与 csv_path 只能提供一个")
+    path = traffic_file or csv_path
+    mode = (source or "auto").lower()
+    if mode not in ("auto", "builtin", "alibaba_pts"):
+        raise ValueError("source 只能是 auto / builtin / alibaba_pts，收到 %r" % (source,))
+
+    if mode == "builtin" and path:
+        raise ValueError("source=builtin 时不应提供流量文件")
+    if mode == "alibaba_pts":
+        if not path:
+            raise ValueError("source=alibaba_pts 需要提供流量文件")
+        return TrafficScenario.load_alibaba_pts(
+            path, name=profile, step_seconds=step_seconds,
+            src_step_seconds=src_step_seconds, value_column=traffic_column,
+            time_column=time_column, gap_factor=gap_factor)
+    if path:
+        return TrafficScenario.load_csv(
+            path, name=profile, step_seconds=step_seconds,
+            src_step_seconds=src_step_seconds, value_column=traffic_column,
+            time_column=time_column, gap_factor=gap_factor)
+
     if profile == "composite":
         return build_composite_profile(steps=steps, seed=seed, step_seconds=step_seconds)
     return generate_traffic(profile, steps=steps, seed=seed, step_seconds=step_seconds)
