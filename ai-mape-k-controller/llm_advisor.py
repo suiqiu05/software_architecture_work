@@ -207,6 +207,56 @@ SLO p95={config.get('slo_latency_ms', 300):.0f} ms, 控制周期={config.get('st
             return False, {"error": "模型未返回可解析的 JSON", "raw": text[:300]}
         return True, _sanitize_params(parsed)
 
+    # ---------------- 1b) 实验前：结构化策略候选（离线搜索） ----------------
+    def suggest_strategies(self, features: Dict[str, Any], config: Dict[str, float],
+                           profile: str = "composite", n_candidates: int = 3
+                           ) -> Tuple[bool, Any]:
+        """给出 2~4 个结构化策略候选；任何非法输出都返回 (False, 说明)。
+
+        只做**低频策略选择**：不参与逐周期数值预测，也不会被控制环调用。
+        """
+        from strategy_card import (MAX_CANDIDATES, MIN_CANDIDATES, STRATEGY_IDS,
+                                   parse_candidates)
+
+        count = int(max(MIN_CANDIDATES, min(MAX_CANDIDATES, int(n_candidates))))
+        spec = _param_spec()
+        compact = {key: (round(value, 4) if isinstance(value, float) else value)
+                   for key, value in features.items()}
+        prompt = f"""你是 Kubernetes 弹性伸缩的策略选择器。给你一段回放流量的**离线特征**，\
+请给出 {count} 个候选控制策略（{MIN_CANDIDATES}~{MAX_CANDIDATES} 个之间），只输出 JSON。
+
+流量形态: {profile}
+特征(JSON): {json.dumps(compact, ensure_ascii=False, sort_keys=True)}
+系统: 单副本吞吐={config.get('pod_capacity_rps', 60):.0f} rps, \
+SLO p95={config.get('slo_latency_ms', 300):.0f} ms, 控制周期={config.get('step_seconds', 5):.0f} s, \
+冷启动={config.get('startup_steps', 2)} 个周期, 副本上限={config.get('max_replicas', 40)}
+
+可选 strategy_id 只能是：{list(STRATEGY_IDS)}
+参数安全区间（越界会被钳制）：margin {spec['margin']['min']}~{spec['margin']['max']}, \
+target_util {spec['target_util']['min']}~{spec['target_util']['max']}, \
+horizon {spec['horizon']['min']:.0f}~{spec['horizon']['max']:.0f}
+
+可选先验（**没有把握就省略这些字段**，不要瞎猜）：
+- ensemble_prior: 只允许 last / ewma / holt / fourier_rls 四个键，非负权重，服务端会自动归一化；
+  周期性强度高且主周期明显 → 提高 fourier_rls；突发比例高 → 提高 last；
+  平稳但缓慢漂移 → 偏向 ewma / holt。
+- season_period: 整数 8~720（控制周期），应接近特征里的 dominant_period；无周期则省略。
+
+输出格式（严格 JSON，不要解释、不要代码围栏）：
+{{"strategies": [{{"strategy_id": "<枚举值>", "margin": <float>, "target_util": <float>, \
+"horizon": <int>, "rationale": "<不超过40字>", "risk_flags": ["<风险标签>"], \
+"ensemble_prior": {{"fourier_rls": 0.6, "ewma": 0.4}}, "season_period": <int>}}]}}"""
+        ok, text = self.chat([{"role": "user", "content": prompt}], max_tokens=800)
+        if not ok:
+            return False, {"error": str(text)[:300]}
+        parsed = _extract_json(text)
+        if parsed is None:
+            return False, {"error": "模型未返回可解析的 JSON", "raw": text[:300]}
+        valid, cards, notices = parse_candidates(parsed, count)
+        if not valid:
+            return False, {"error": "候选不合法", "details": notices, "raw": text[:300]}
+        return True, [card.to_dict() for card in cards]
+
     # ---------------- 2) 实验后：结论报告 ----------------
     def explain_results(self, summary: Dict[str, Dict[str, float]],
                         config: Dict[str, float], profile: str = "composite"

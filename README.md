@@ -202,6 +202,64 @@ needed = ceil( upper(≤1.5×point) × margin(1.05~1.35) / (pod_capacity × targ
    说明它的优势**不只来自资源无上限**，更来自**副本常驻 = 零冷启动延迟**——这是物理优势，
    任何"观测后再扩容"的控制器都无法完全消除，只能靠预测提前量或预热池来缓解。
 
+### 大模型：三种模式与公平性边界
+
+大模型**不进控制环**：5s 实时控制始终由本地在线学习（Hedge 集成 + 自适应安全边际）完成，
+控制周期内不发起任何网络调用。LLM 只在实验**开始前**被调用一次，负责低频的策略选择。
+
+| 模式 | 行为 | 参数 |
+|---|---|---|
+| `off`（默认） | 完全不调用 LLM | `--llm-mode off` |
+| `advise` | 单次提示，建议一组 margin / target_util / horizon | `--llm-mode advise` 或旧的 `--llm` |
+| `search` | 一次生成 2~4 个 `StrategyCard` 候选，逐个评估后选优 | `--llm-mode search --llm-candidates 3` |
+
+`search` 的流程（全部离线）：
+
+1. `workload_features.py` 提取确定性流量特征（均值/分位/标准差、峰值比、趋势、波动率、
+   变化点、自相关主周期与周期性强度、突发比例）；
+2. LLM 一次返回 2~4 个结构化候选：`strategy_id`（固定枚举
+   `steady_conservative` / `periodic_follow` / `burst_guard` / `conservative_fallback`）、
+   `margin`、`target_util`、`horizon`、`rationale`、`risk_flags`；
+3. 所有数值复用 `AdaptivePlanner.param_spec()` 的安全边界并钳制，越界值被夹回而非静默接受；
+4. 用**同一段完整目标轨迹**依次只跑 AI-MAPE 候选（这一步必然看到未来，属离线评估），
+   按「SLO 预算硬约束 → 综合分 → 成本」选优；**若无任何候选满足 SLO 预算，返回
+   `no_compliant_candidate` 并回退默认 AI-MAPE，不会挑一个违反候选**；
+5. 把选中的 StrategyCard 注入最终四控制器对比实验。
+
+**公平性边界（重要，写结论时必须区分）**：
+
+- `--llm-feature-mode full`：特征用整段轨迹，LLM **看到了未来**，只能做离线分析/上限评估；
+- `--llm-feature-mode causal`（默认）：只表示 **LLM 的输入**不使用未来（仅前导窗口，默认
+  前 20%，可 `--llm-prefix-steps` 指定）。它**不代表整个流程在线可用**——`search` 在候选
+  比较阶段仍要用**完整目标轨迹**回放每个候选（`selection_visibility=full_target_replay`），
+  因此 search 的定位是**离线策略优化器**，不能称为"在线可用"；
+- 产物中 `online_claim_allowed` 恒为 `false`：search 与 advise 都不允许声称做了在线因果
+  决策。项目里真正在线运行的是本地学习控制器，它与 LLM 无关。
+
+LLM 只做**低频策略选择**，不负责逐周期数值预测——后者始终由本地在线学习完成。
+
+**LLM 对在线预测器的影响方式**：`StrategyCard` 可选带 `ensemble_prior`（只允许
+`last / ewma / holt / fourier_rls`，权重非负、自动归一化）与 `season_period`
+（8~720 控制周期）。它只设置集成预测器的**初始权重与季节周期**，后续每个控制周期
+仍由本地 Hedge 在线学习按真实损失更新；LLM 在控制周期内**不会被调用**，也不锁定权重。
+
+**默认基线防护与接受门槛**：每次 `search` 都先评估「无 hints 的默认 AI-MAPE」并记为
+`origin=default` 基线；每个候选（含基线）用 `--llm-eval-seeds` 个噪声种子（默认 3，
+1~5）重复评估，聚合指标取中位数，SLO 合规要求至少 `ceil(seeds×2/3)` 次达标。
+LLM 候选必须**同时**满足：合规次数达标、中位综合分 ≥ 基线 + `--llm-min-uplift`
+（默认 0.5）、中位成本增幅 ≤ `--llm-max-cost-increase-pct`（默认 5%），才允许注入；
+否则一律回退默认 AI-MAPE（`fallback_default=true`、`applied_hints={}`），不会挑
+"最不差的 LLM"。LLM 候选按 `(margin, target_util, horizon)` 去重，去重后少于 2 组
+不同参数即判失败。
+
+> 这是**离线样本内搜索**：候选比较与接受判定都用完整目标轨迹回放，结论只对这段
+> 回放流量的样本成立，不能声称在线可用。
+
+产物：`outdir/llm_strategy.json`（候选、选中策略、应用后参数、选择依据、模型名、
+causal/full 模式、失败原因）、`outdir/llm_trials.json`（每个候选的试验指标）。
+Key 永不写入任何产物。未配置 Key、超时、返回非法 JSON 或候选不合格时，自动回退默认
+AI-MAPE 参数并照常完成实验（`fallback_default=true`）。
+
 ### 可移植性
 
 所有路径均由 `__file__` 推导，代码中不含任何绝对路径；`pack.py` 打包时排除 `.venv`、`results`、
